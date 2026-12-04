@@ -41,8 +41,8 @@ def _f(name, default):
     return float(os.environ.get(name, default))
 
 
-RATIO_MIN = _f("RATIO_MIN", 0.35)       # نسبت ریکشن به ویو (حداقل) ≈ ۲۵٪
-RATIO_MAX = _f("RATIO_MAX", 0.55)       # نسبت ریکشن به ویو (حداکثر) ≈ ۴۵٪
+RATIO_MIN = _f("RATIO_MIN", 0.3)       # نسبت ریکشن به ویو (حداقل) ≈ ۲۵٪
+RATIO_MAX = _f("RATIO_MAX", 0.5)       # نسبت ریکشن به ویو (حداکثر) ≈ ۴۵٪
 FIRST_DELAY = (10, 25)                  # ثانیه تا اولین ریکشن
 GAP = (2.0, 14.0)                       # فاصله‌ی بین ریکشن‌های پشت‌سرهم (ثانیه)
 POLL_MIN, POLL_MAX = 20.0, 90.0         # فاصله‌ی چک کردن ویو (به‌تدریج بیشتر می‌شود)
