@@ -41,8 +41,8 @@ def _f(name, default):
     return float(os.environ.get(name, default))
 
 
-RATIO_MIN = _f("RATIO_MIN", 0.25)       # نسبت ریکشن به ویو (حداقل) ≈ ۲۵٪
-RATIO_MAX = _f("RATIO_MAX", 0.45)       # نسبت ریکشن به ویو (حداکثر) ≈ ۴۵٪
+RATIO_MIN = _f("RATIO_MIN", 0.5)       # نسبت ریکشن به ویو (حداقل) ≈ ۲۵٪
+RATIO_MAX = _f("RATIO_MAX", 0.7)       # نسبت ریکشن به ویو (حداکثر) ≈ ۴۵٪
 FIRST_DELAY = (10, 25)                  # ثانیه تا اولین ریکشن
 GAP = (2.0, 14.0)                       # فاصله‌ی بین ریکشن‌های پشت‌سرهم (ثانیه)
 POLL_MIN, POLL_MAX = 20.0, 90.0         # فاصله‌ی چک کردن ویو (به‌تدریج بیشتر می‌شود)
@@ -58,7 +58,7 @@ AUTO_CHANNELS = {c.strip().lower().lstrip("@") for c in os.environ.get("AUTO_CHA
 ADMIN_IDS = {int(x) for x in re.findall(r"\d+", os.environ.get("ADMIN_IDS", ""))}  # خالی = همه
 
 # وزن ریکشن‌ها (❤️ غالب، بقیه کم‌تر؛ مثل رفتار واقعی کاربران)
-REACTION_WEIGHTS = {"❤️": 56, "🔥": 14, "👍": 12, "👏": 6, "🙏": 4, "🥰": 3, "😍": 2, "🎉": 2, "💯": 1}
+REACTION_WEIGHTS = {"❤️": 80, "🔥": 14, "👍": 12, "👏": 6, "🙏": 4}
 _EMOJIS = list(REACTION_WEIGHTS)
 _WEIGHTS = list(REACTION_WEIGHTS.values())
 
