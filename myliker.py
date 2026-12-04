@@ -58,7 +58,7 @@ AUTO_CHANNELS = {c.strip().lower().lstrip("@") for c in os.environ.get("AUTO_CHA
 ADMIN_IDS = {int(x) for x in re.findall(r"\d+", os.environ.get("ADMIN_IDS", ""))}  # خالی = همه
 
 # وزن ریکشن‌ها (❤️ غالب، بقیه کم‌تر؛ مثل رفتار واقعی کاربران)
-REACTION_WEIGHTS = {"❤️": 80, "🔥": 14, "👍": 12, "👏": 6, "🙏": 4}
+REACTION_WEIGHTS = {"❤️": 90, "🔥": 14, "👍": 12, "👏": 6, "🙏": 4}
 _EMOJIS = list(REACTION_WEIGHTS)
 _WEIGHTS = list(REACTION_WEIGHTS.values())
 
