@@ -9,8 +9,10 @@ Smart Liker Bot v6 — لایکر هوشمند، طبیعی و مبتنی بر �
 • اگر ویو در دسترس نبود (کانال خصوصی) → منحنی طبیعی جایگزین
 • حالت خودکار: اگر ربات اصلی ادمین کانال باشد، بدون فوروارد هم کار می‌کند
 
-توکن‌ها: لیست HARDCODED_TOKENS داخل همین فایل (+ اختیاری: tokens.txt،
-         متغیر BOT_TOKENS یا TOKEN_1 … TOKEN_200 که به انتهای لیست اضافه می‌شوند)
+توکن‌ها: لیست HARDCODED_TOKENS داخل همین فایل (همچنان فعال) +
+         MAIN_TOKEN  = توکن ربات اصلی (اگر گذاشته شود، ربات اصلی می‌شود)
+         EXTRA_TOKENS = بقیه‌ی ربات‌ها، هر خط یک توکن (یا با فاصله/ویرگول)
+         (اختیاری: tokens.txt، BOT_TOKENS، TOKEN_1 … TOKEN_200)
 """
 
 import os
@@ -22,13 +24,14 @@ import random
 import hashlib
 import logging
 import threading
+import html
 from collections import deque
 
 import httpx
 from flask import Flask, request
-from telegram import Bot, ReactionTypeEmoji, Update
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, ReactionTypeEmoji, Update
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
-from telegram.ext import Application, CommandHandler, MessageHandler, filters
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
 logging.basicConfig(format="%(asctime)s [%(levelname)s] %(message)s", level=logging.INFO)
 log = logging.getLogger("SmartLiker")
@@ -41,10 +44,12 @@ def _f(name, default):
     return float(os.environ.get(name, default))
 
 
-RATIO_MIN = _f("RATIO_MIN", 0.3)       # نسبت ریکشن به ویو (حداقل) ≈ ۲۵٪
-RATIO_MAX = _f("RATIO_MAX", 0.5)       # نسبت ریکشن به ویو (حداکثر) ≈ ۴۵٪
+RATIO_MIN = _f("RATIO_MIN", 0.3)       # نسبت ریکشن به ویو (حداقل)
+RATIO_MAX = _f("RATIO_MAX", 0.5)       # نسبت ریکشن به ویو (حداکثر)
 FIRST_DELAY = (10, 25)                  # ثانیه تا اولین ریکشن
-GAP = (2.0, 14.0)                       # فاصله‌ی بین ریکشن‌های پشت‌سرهم (ثانیه)
+LAG = (45, 150)                         # ریکشن‌ها چند ثانیه از ویو عقب‌ترند (هر پست یک مقدار)
+RAMP_TAU = (150, 400)                   # سرعت گرم شدن؛ اول کم، بعد کم‌کم به درصد اصلی می‌رسد (ثانیه)
+SKIP_CHANCE = 0.2                       # احتمال مکث کامل در یک دور (نامنظمی)
 POLL_MIN, POLL_MAX = 20.0, 90.0         # فاصله‌ی چک کردن ویو (به‌تدریج بیشتر می‌شود)
 MIN_SESSION = _f("MIN_SESSION", 600)    # حداقل مدت جلسه (ثانیه) قبل از تشخیص توقف رشد
 MAX_SESSION = _f("MAX_SESSION", 5400)   # حداکثر مدت جلسه (۹۰ دقیقه)
@@ -52,6 +57,7 @@ STALL_POLLS = 4                         # چند چک پشت‌سرهم بدون
 CURVE_FRACTION = (0.45, 0.80)           # حالت بدون ویو: چند درصد ربات‌ها ریکشن بزنند
 CURVE_TAU = (240, 600)                  # حالت بدون ویو: سرعت رشد منحنی (ثانیه)
 MAX_RETRIES = 3
+MAX_PER_CYCLE = 3                       # حداکثر ریکشن در هر دور چک ویو
 
 AUTO_MODE = os.environ.get("AUTO_MODE", "1") == "1"          # واکنش خودکار به پست جدید کانال
 AUTO_CHANNELS = {c.strip().lower().lstrip("@") for c in os.environ.get("AUTO_CHANNELS", "").split(",") if c.strip()}
@@ -97,11 +103,18 @@ HARDCODED_TOKENS = [
 ]
 
 def load_tokens():
-    found = list(HARDCODED_TOKENS)
+    # ترتیب مهم است: اولین توکن = ربات اصلی (ادمین کانال، دریافت‌کننده‌ی آپدیت‌ها)
+    found = []
+    main_env = TOKEN_RE.findall(os.environ.get("MAIN_TOKEN", ""))
+    if main_env:
+        found.append(main_env[0])                       # ربات اصلی از متغیر MAIN_TOKEN (اولویت اول)
+    found += HARDCODED_TOKENS                           # توکن‌های داخل کد (همچنان فعال)
     path = os.environ.get("TOKENS_FILE", "tokens.txt")
     if os.path.exists(path):
         with open(path, encoding="utf-8") as fh:
             found += TOKEN_RE.findall(fh.read())
+    # EXTRA_TOKENS: بقیه‌ی ربات‌ها در یک متغیر؛ هر خط (یا با فاصله/ویرگول) یک توکن
+    found += TOKEN_RE.findall(os.environ.get("EXTRA_TOKENS", ""))
     found += TOKEN_RE.findall(os.environ.get("BOT_TOKENS", ""))
     for i in range(1, 201):
         found += TOKEN_RE.findall(os.environ.get(f"TOKEN_{i}", ""))
@@ -114,11 +127,13 @@ def load_tokens():
 
 
 BOT_TOKENS = load_tokens()
-log.info(f"📋 توکن‌های بارگذاری‌شده: {len(BOT_TOKENS)}")
+log.info(f"📋 توکن‌های بارگذاری‌شده: {len(BOT_TOKENS)} (ربات اصلی: ...{BOT_TOKENS[0][:10] if BOT_TOKENS else '—'})")
 
 _bot_cache = {}
 _active = set()                      # (chat_id, msg_id) جلسه‌های در حال اجرا
 _done_recent = {}                    # جلوگیری از اجرای دوباره‌ی یک پست
+_cancels = {}                        # (chat_id, msg_id) → Event برای کنسل کردن
+_subscribers = set()                 # کسانی که /start زده‌اند (گیرنده‌ی اعلان پست‌های خودکار)
 _stats = {"sessions": 0, "reactions": 0, "errors": 0}
 _http = None
 
@@ -205,13 +220,49 @@ async def try_reaction(token, chat_id, msg_id, idx):
     return False
 
 
+async def nap(cancel, sec):
+    """صبر می‌کند؛ اگر وسطش کنسل شد True برمی‌گرداند"""
+    if cancel is None:
+        await asyncio.sleep(sec)
+        return False
+    try:
+        await asyncio.wait_for(cancel.wait(), timeout=sec)
+        return True
+    except asyncio.TimeoutError:
+        return False
+
+
+def human_gap():
+    """فاصله‌ی نامنظم بین ریکشن‌ها: بیشتر معمولی، گاهی پشت‌هم، گاهی مکث بلند"""
+    r = random.random()
+    if r < 0.15:
+        return random.uniform(2, 6)
+    if r < 0.85:
+        return random.uniform(8, 35)
+    return random.uniform(40, 120)
+
+
+def lagged_views(history, elapsed, lag):
+    """ویویی که lag ثانیه پیش بوده (ریکشن‌ها پشت ویو حرکت می‌کنند)"""
+    t = elapsed - lag
+    val = history[0][1]
+    for tt, vv in history:
+        if tt <= t:
+            val = vv
+        else:
+            break
+    return val
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 🧠 هسته: یک جلسه‌ی کامل برای یک پست
 # ══════════════════════════════════════════════════════════════════════
-async def run_session(chat_id, msg_id, username=None, progress=None):
+async def run_session(chat_id, msg_id, username=None, progress=None, cancel=None):
     n = len(BOT_TOKENS)
     queue = deque(random.sample(range(n), n))       # ترتیب تصادفی ربات‌ها؛ هر ربات حداکثر یک‌بار
     ratio = random.uniform(RATIO_MIN, RATIO_MAX)    # شخصیت این پست
+    lag = random.uniform(*LAG)
+    ramp_tau = random.uniform(*RAMP_TAU)
     t0 = time.monotonic()
     sent = dead = consec_fail = 0
     history = []                                    # (زمان، ویو)
@@ -220,10 +271,18 @@ async def run_session(chat_id, msg_id, username=None, progress=None):
     curve_final = curve_tau = 0
     reason = "پایان"
 
-    await asyncio.sleep(random.uniform(*FIRST_DELAY))
+    def _res(r):
+        return dict(sent=sent, dead=dead, views=last_views, mode=mode,
+                    secs=time.monotonic() - t0, reason=r)
+
+    if await nap(cancel, random.uniform(*FIRST_DELAY)):
+        return _res("کنسل شد")
 
     while True:
         elapsed = time.monotonic() - t0
+
+        if cancel is not None and cancel.is_set():
+            return _res("کنسل شد")
 
         # ── ۱) هدف فعلی را حساب کن ────────────────────────────────
         views = await fetch_views(username, msg_id)
@@ -241,14 +300,20 @@ async def run_session(chat_id, msg_id, username=None, progress=None):
                 await progress(mode, last_views, ratio, curve_final)
 
         if mode == "views":
-            v = last_views or 0
-            target = min(n, max(1, round(v * ratio)))
+            lv = lagged_views(history, elapsed, lag) if history else 0
+            ramp = 1 - math.exp(-elapsed / ramp_tau)
+            target = min(n, round(lv * ratio * ramp))
+            target = min(target, round((last_views or 0) * ratio))
         else:
             target = min(curve_final, max(1, math.ceil(curve_final * (1 - math.exp(-elapsed / curve_tau)))))
 
         # ── ۲) ریکشن‌های عقب‌افتاده را پراکنده بفرست ───────────────
-        pending = target - sent
+        pending = min(target - sent, MAX_PER_CYCLE)
+        if pending > 0 and random.random() < SKIP_CHANCE:
+            pending = 0                                # این دور مکث (طبیعی‌تر)   # سقف ریکشن در هر دور (جلوگیری از ریزش ناگهانی)
         while pending > 0 and queue:
+            if cancel is not None and cancel.is_set():
+                return _res("کنسل شد")
             idx = queue.popleft()
             if await try_reaction(BOT_TOKENS[idx], chat_id, msg_id, idx + 1):
                 sent += 1
@@ -262,7 +327,8 @@ async def run_session(chat_id, msg_id, username=None, progress=None):
                     return dict(sent=sent, dead=dead, views=last_views, mode=mode,
                                 secs=time.monotonic() - t0, reason="ربات‌ها به پست دسترسی ندارند")
             if pending > 0:
-                await asyncio.sleep(random.uniform(GAP[0], max(GAP[0] + 1, GAP[1] - pending)))
+                if await nap(cancel, human_gap()):
+                    return _res("کنسل شد")
 
         # ── ۳) شرط‌های پایان ───────────────────────────────────────
         elapsed = time.monotonic() - t0
@@ -275,7 +341,7 @@ async def run_session(chat_id, msg_id, username=None, progress=None):
         if mode == "curve" and sent >= curve_final:
             reason = "منحنی کامل شد"
             break
-        if mode == "views" and elapsed >= MIN_SESSION and len(history) > STALL_POLLS:
+        if mode == "views" and elapsed >= max(MIN_SESSION, 3 * ramp_tau) and len(history) > STALL_POLLS:
             old = history[-1 - STALL_POLLS][1]
             if history[-1][1] <= old * 1.02 + 1:
                 reason = "رشد ویو متوقف شد"
@@ -283,20 +349,27 @@ async def run_session(chat_id, msg_id, username=None, progress=None):
 
         # ── ۴) صبر تا چک بعدی (به‌تدریج کندتر) ─────────────────────
         interval = min(POLL_MAX, POLL_MIN + elapsed / 30) * random.uniform(0.8, 1.25)
-        await asyncio.sleep(interval)
+        if await nap(cancel, interval):
+            return _res("کنسل شد")
 
     return dict(sent=sent, dead=dead, views=last_views, mode=mode,
                 secs=time.monotonic() - t0, reason=reason)
 
 
-async def session_job(chat_id, msg_id, username=None, progress=None, finish=None):
-    key = (chat_id, msg_id)
+def reserve(key):
+    """جلسه را رزرو می‌کند؛ False = قبلاً در حال اجراست یا به‌تازگی تمام شده"""
     if key in _active or time.time() - _done_recent.get(key, 0) < 6 * 3600:
-        return None
+        return False
     _active.add(key)
+    _cancels[key] = asyncio.Event()
+    return True
+
+
+async def session_job(chat_id, msg_id, username=None, progress=None, finish=None):
+    key = (chat_id, msg_id)          # قبلاً با reserve رزرو شده
     _stats["sessions"] += 1
     try:
-        res = await run_session(chat_id, msg_id, username, progress)
+        res = await run_session(chat_id, msg_id, username, progress, _cancels.get(key))
         _done_recent[key] = time.time()
         log.info(f"🎯 {key}: {res}")
         if finish:
@@ -306,6 +379,7 @@ async def session_job(chat_id, msg_id, username=None, progress=None, finish=None
         log.error(f"❌ session error: {e}", exc_info=True)
     finally:
         _active.discard(key)
+        _cancels.pop(key, None)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -340,6 +414,8 @@ def _allowed(user):
 async def cmd_start(update: Update, context):
     if not _allowed(update.effective_user):
         return
+    if update.effective_user:
+        _subscribers.add(update.effective_user.id)
     await update.message.reply_text(
         f"👋 <b>لایکر هوشمند فعال است</b>\n\n"
         f"🤖 ربات‌های متصل: <b>{len(BOT_TOKENS)}</b>\n\n"
@@ -347,7 +423,7 @@ async def cmd_start(update: Update, context):
         f"من ویو پست را زیر نظر می‌گیرم و هم‌گام با رشد ویو، ریکشن‌ها را "
         f"به‌صورت طبیعی و پراکنده می‌زنم؛ وقتی ویو دیگر بالا نرفت، خودم تمام می‌کنم.\n\n"
         f"{'⚡ حالت خودکار روشن است: اگر من ادمین کانال باشم، پست‌های جدید بدون فوروارد هم پردازش می‌شوند.' if AUTO_MODE else ''}\n\n"
-        f"📊 /status — وضعیت",
+        f"📊 /status — وضعیت\n⛔ /stop — کنسل همه‌ی پست‌های در حال پردازش",
         parse_mode="HTML",
     )
 
@@ -366,10 +442,58 @@ async def cmd_status(update: Update, context):
     )
 
 
+def cancel_kb(chat_id, msg_id):
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⛔ کنسل این پست", callback_data=f"x|{chat_id}|{msg_id}")]])
+
+
+def post_header(title, username, msg_id, chat_id):
+    name = html.escape(title or (f"@{username}" if username else str(chat_id)))
+    if username:
+        return f'📢 <a href="https://t.me/{username}/{msg_id}">{name} · پست {msg_id}</a>'
+    return f"📢 {name} · پست {msg_id}"
+
+
+async def start_tracked(context, chat_id, msg_id, username, statuses, header):
+    """پیام‌های وضعیت (با دکمه‌ی کنسل) را همگام با جلسه به‌روز می‌کند"""
+    kb = cancel_kb(chat_id, msg_id)
+
+    async def edit_all(txt, with_kb=True):
+        for m in statuses:
+            try:
+                await m.edit_text(txt, parse_mode="HTML", disable_web_page_preview=True,
+                                  reply_markup=kb if with_kb else None)
+            except Exception:
+                pass
+
+    async def progress(mode, views, ratio, curve_final):
+        if mode == "views":
+            txt = (f"{header}\n\n✅ <b>شروع شد</b>\n👁 ویو فعلی: <b>{views}</b>\n"
+                   f"🎯 ریکشن‌ها هم‌گام با رشد ویو (≈ {ratio * 100:.1f}٪) زده می‌شوند.")
+        else:
+            txt = (f"{header}\n\n✅ <b>شروع شد</b>\n⚠️ ویو در دسترس نیست (کانال خصوصی؟)\n"
+                   f"🎯 حالت منحنی طبیعی — حدود <b>{curve_final}</b> ریکشن.")
+        await edit_all(txt)
+
+    async def finish(res):
+        icon = "⛔" if "کنسل" in res["reason"] else "🎯"
+        await edit_all(
+            f"{header}\n\n{icon} <b>پایان</b> ({res['reason']})\n"
+            f"👍 ریکشن موفق: <b>{res['sent']}</b>\n"
+            f"❌ ربات ناموفق: <b>{res['dead']}</b>\n"
+            f"👁 ویو نهایی: <b>{res['views'] if res['views'] is not None else '—'}</b>\n"
+            f"⏱ مدت: <b>{_fmt_secs(res['secs'])}</b>",
+            with_kb=False,
+        )
+
+    context.application.create_task(session_job(chat_id, msg_id, username, progress, finish))
+
+
 async def forward_handler(update: Update, context):
     message = update.message
     if not message or not _allowed(update.effective_user):
         return
+    if update.effective_user:
+        _subscribers.add(update.effective_user.id)
     chat_id, msg_id, username = get_forward_info(message)
     if not chat_id:
         if message.forward_origin or message.forward_date:
@@ -378,37 +502,18 @@ async def forward_handler(update: Update, context):
             await message.reply_text("📌 یک پست از کانال را فوروارد کنید. /start برای راهنما", parse_mode="HTML")
         return
     if (chat_id, msg_id) in _active:
-        await message.reply_text("⏳ این پست همین الان در حال پردازش است.")
+        await message.reply_text("⏳ این پست همین الان در حال پردازش است.", reply_markup=cancel_kb(chat_id, msg_id))
+        return
+    if not reserve((chat_id, msg_id)):
+        await message.reply_text("ℹ️ این پست در ۶ ساعت اخیر پردازش شده است.")
         return
 
-    status = await message.reply_text("🔎 در حال بررسی پست...")
-
-    async def progress(mode, views, ratio, curve_final):
-        if mode == "views":
-            txt = (f"✅ <b>شروع شد</b>\n👁 ویو فعلی: <b>{views}</b>\n"
-                   f"🎯 ریکشن‌ها هم‌گام با رشد ویو (≈ {ratio * 100:.1f}٪) زده می‌شوند.")
-        else:
-            txt = (f"✅ <b>شروع شد</b>\n⚠️ ویو در دسترس نیست (کانال خصوصی؟)\n"
-                   f"🎯 حالت منحنی طبیعی — حدود <b>{curve_final}</b> ریکشن.")
-        try:
-            await status.edit_text(txt, parse_mode="HTML")
-        except Exception:
-            pass
-
-    async def finish(res):
-        try:
-            await status.edit_text(
-                f"🎯 <b>پایان</b> ({res['reason']})\n"
-                f"👍 ریکشن موفق: <b>{res['sent']}</b>\n"
-                f"❌ ربات ناموفق: <b>{res['dead']}</b>\n"
-                f"👁 ویو نهایی: <b>{res['views'] if res['views'] is not None else '—'}</b>\n"
-                f"⏱ مدت: <b>{_fmt_secs(res['secs'])}</b>",
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
-
-    context.application.create_task(session_job(chat_id, msg_id, username, progress, finish))
+    origin = getattr(message, "forward_origin", None)
+    title = getattr(getattr(origin, "chat", None), "title", None) or getattr(getattr(message, "forward_from_chat", None), "title", None)
+    header = post_header(title, username, msg_id, chat_id)
+    status = await message.reply_text(f"{header}\n\n🔎 در حال بررسی پست...", parse_mode="HTML",
+                                      disable_web_page_preview=True, reply_markup=cancel_kb(chat_id, msg_id))
+    await start_tracked(context, chat_id, msg_id, username, [status], header)
 
 
 async def channel_post_handler(update: Update, context):
@@ -418,8 +523,57 @@ async def channel_post_handler(update: Update, context):
     uname = (post.chat.username or "").lower()
     if AUTO_CHANNELS and uname not in AUTO_CHANNELS and str(post.chat.id) not in AUTO_CHANNELS:
         return
+    key = (post.chat.id, post.message_id)
+    if not reserve(key):
+        return
     log.info(f"⚡ پست جدید در {post.chat.id}/{post.message_id}")
-    context.application.create_task(session_job(post.chat.id, post.message_id, post.chat.username))
+    header = post_header(post.chat.title, post.chat.username, post.message_id, post.chat.id)
+    statuses = []
+    for uid in set(ADMIN_IDS) | _subscribers:       # اعلان به ادمین‌ها (باید ربات را /start کرده باشند)
+        try:
+            statuses.append(await context.bot.send_message(
+                uid, f"⚡ <b>پست جدید در کانال</b>\n{header}\n\n🔎 در حال بررسی پست...",
+                parse_mode="HTML", disable_web_page_preview=True,
+                reply_markup=cancel_kb(*key)))
+        except Exception as e:
+            log.debug(f"notify {uid} failed: {e}")
+    await start_tracked(context, key[0], key[1], post.chat.username, statuses, header)
+
+
+async def cancel_callback(update: Update, context):
+    q = update.callback_query
+    if not q or not _allowed(q.from_user):
+        if q:
+            await q.answer("اجازه نداری", show_alert=True)
+        return
+    try:
+        _, c, m = (q.data or "").split("|")
+        key = (int(c), int(m))
+    except ValueError:
+        await q.answer()
+        return
+    ev = _cancels.get(key)
+    if ev is not None and key in _active:
+        ev.set()
+        await q.answer("⛔ کنسل شد")
+    else:
+        await q.answer("این پست دیگر در حال پردازش نیست")
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+
+async def cmd_stop(update: Update, context):
+    if not _allowed(update.effective_user):
+        return
+    n = 0
+    for key in list(_active):
+        ev = _cancels.get(key)
+        if ev is not None:
+            ev.set()
+            n += 1
+    await update.message.reply_text(f"⛔ {n} پست در حال پردازش کنسل شد." if n else "هیچ پستی در حال پردازش نیست.")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -450,6 +604,8 @@ def main():
     application = Application.builder().token(main_token).concurrent_updates(True).build()
     application.add_handler(CommandHandler("start", cmd_start))
     application.add_handler(CommandHandler("status", cmd_status))
+    application.add_handler(CommandHandler("stop", cmd_stop))
+    application.add_handler(CallbackQueryHandler(cancel_callback, pattern=r"^x\|"))
     application.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, forward_handler))
     application.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, channel_post_handler))
 
@@ -457,7 +613,7 @@ def main():
         log.error(f"❌ {context.error}", exc_info=context.error)
     application.add_error_handler(on_error)
 
-    allowed = ["message", "channel_post"]
+    allowed = ["message", "channel_post", "callback_query"]
     webhook_url = os.environ.get("RENDER_EXTERNAL_URL")
 
     if not webhook_url:
