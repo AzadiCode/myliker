@@ -44,15 +44,15 @@ def _f(name, default):
     return float(os.environ.get(name, default))
 
 
-RATIO_MIN = _f("RATIO_MIN", 0.3)       # نسبت ریکشن به ویو (حداقل)
-RATIO_MAX = _f("RATIO_MAX", 0.5)       # نسبت ریکشن به ویو (حداکثر)
+RATIO_MIN = _f("RATIO_MIN", 0.12)       # نسبت ریکشن به ویو (حداقل)
+RATIO_MAX = _f("RATIO_MAX", 0.70)       # نسبت ریکشن به ویو (حداکثر)
 FIRST_DELAY = (10, 25)                  # ثانیه تا اولین ریکشن
-LAG = (45, 150)                         # ریکشن‌ها چند ثانیه از ویو عقب‌ترند (هر پست یک مقدار)
-RAMP_TAU = (150, 400)                   # سرعت گرم شدن؛ اول کم، بعد کم‌کم به درصد اصلی می‌رسد (ثانیه)
+LAG = (15, 60)                         # ریکشن‌ها چند ثانیه از ویو عقب‌ترند (هر پست یک مقدار)
+RAMP_TAU = (60, 180)                   # سرعت گرم شدن؛ اول کم، بعد کم‌کم به درصد اصلی می‌رسد (ثانیه)
 SKIP_CHANCE = 0.2                       # احتمال مکث کامل در یک دور (نامنظمی)
-POLL_MIN, POLL_MAX = 60.0, 180.0        # فاصله‌ی چک کردن ویو (به‌تدریج بیشتر می‌شود)
+POLL_MIN, POLL_MAX = 15.0, 180.0        # فاصله‌ی چک کردن ویو (به‌تدریج بیشتر می‌شود)
 MIN_SESSION = _f("MIN_SESSION", 600)    # حداقل مدت جلسه (ثانیه) قبل از تشخیص توقف رشد
-MAX_SESSION = _f("MAX_SESSION", 10800)   # حداکثر مدت جلسه (۹۰ دقیقه)
+MAX_SESSION = _f("MAX_SESSION", 10800)   # حداکثر مدت جلسه (۳ ساعت)
 STALL_POLLS = 20                         # چند چک پشت‌سرهم بدون رشد ویو = پایان
 CURVE_FRACTION = (0.45, 0.80)           # حالت بدون ویو: چند درصد ربات‌ها ریکشن بزنند
 CURVE_TAU = (240, 600)                  # حالت بدون ویو: سرعت رشد منحنی (ثانیه)
@@ -304,6 +304,8 @@ async def run_session(chat_id, msg_id, username=None, progress=None, cancel=None
             ramp = 1 - math.exp(-elapsed / ramp_tau)
             target = min(n, round(lv * ratio * ramp))
             target = min(target, round((last_views or 0) * ratio))
+            if (last_views or 0) >= 1 and elapsed >= 25:
+                target = max(target, 1)                # ریکشن اول دیر نشود
         else:
             target = min(curve_final, max(1, math.ceil(curve_final * (1 - math.exp(-elapsed / curve_tau)))))
 
@@ -348,7 +350,7 @@ async def run_session(chat_id, msg_id, username=None, progress=None, cancel=None
                 break
 
         # ── ۴) صبر تا چک بعدی (به‌تدریج کندتر) ─────────────────────
-        interval = min(POLL_MAX, POLL_MIN + elapsed / 30) * random.uniform(0.8, 1.25)
+        interval = min(POLL_MAX, POLL_MIN + elapsed / 8) * random.uniform(0.8, 1.25)
         if await nap(cancel, interval):
             return _res("کنسل شد")
 
